@@ -1,29 +1,6 @@
 # Project Code Context
 
-## Project Structure
-
-The project is structured as a standalone Caddy module with an accompanying example application.
-
-```
-cadsock/
-├── go.mod
-├── handler.go
-├── hub.go
-└── examples/
-    └── frankenphp-app/
-        ├── Caddyfile
-        ├── auth.php
-        ├── composer.json
-        ├── index.php
-        ├── login.php
-        ├── logout.php
-        ├── send.php
-        └── send_cli.php
-```
-
----
-
-### `cadsock/go.mod`
+## `cadsock/go.mod`
 
 ```go
 module github.com/y-l-g/cadsock
@@ -45,7 +22,7 @@ require (
 
 ---
 
-### `cadsock/handler.go`
+## `cadsock/handler.go`
 
 ```go
 package cadsock
@@ -55,6 +32,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 
@@ -96,6 +75,13 @@ func (h *GoHandler) Provision(ctx caddy.Context) error {
 	h.log = ctx.Logger(h)
 	h.httpClient = &http.Client{}
 	h.ctx, h.cancel = context.WithCancel(ctx)
+
+	if err := h.validateAuthEndpoint(); err != nil {
+		return err
+	}
+	if h.BroadcastSecret == "" {
+		return errors.New("broadcast_secret is required and cannot be empty")
+	}
 
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  1024,
@@ -140,8 +126,8 @@ func (h *GoHandler) Provision(ctx caddy.Context) error {
 
 func (h *GoHandler) Cleanup() error {
 	h.log.Info("cleaning up handler resources")
-	h.cancel()
 	h.hub.Shutdown()
+	h.cancel()
 	return nil
 }
 
@@ -298,6 +284,39 @@ func (h *GoHandler) serveWs(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (h *GoHandler) validateAuthEndpoint() error {
+	if h.AuthEndpoint == "" {
+		return errors.New("auth_endpoint cannot be empty")
+	}
+
+	parsedURL, err := url.Parse(h.AuthEndpoint)
+	if err != nil {
+		return fmt.Errorf("invalid auth_endpoint URL: %w", err)
+	}
+
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return fmt.Errorf("auth_endpoint must use http or https scheme, got: %s", parsedURL.Scheme)
+	}
+
+	host := parsedURL.Hostname()
+	if host == "localhost" || host == "127.0.0.1" {
+		return nil
+	}
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("failed to lookup IP for auth_endpoint host %s: %w", host, err)
+	}
+
+	for _, ip := range ips {
+		if ip.IsPrivate() {
+			return fmt.Errorf("auth_endpoint resolves to a private IP address: %s", ip.String())
+		}
+	}
+
+	return nil
+}
+
 var (
 	_ caddy.Module                = (*GoHandler)(nil)
 	_ caddyhttp.MiddlewareHandler = (*GoHandler)(nil)
@@ -309,7 +328,7 @@ var (
 
 ---
 
-### `cadsock/hub.go`
+## `cadsock/hub.go`
 
 ```go
 package cadsock
@@ -319,6 +338,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -518,23 +538,22 @@ func (b *RedisBroker) Subscribe(ctx context.Context) (<-chan *BrokerMessage, err
 		return nil, err
 	}
 
-	ch := make(chan *BrokerMessage)
+	ch := make(chan *BrokerMessage, 256)
 	go func() {
 		defer close(ch)
 		defer pubsub.Close()
-		redisCh := pubsub.Channel()
 		for {
+			msg, err := pubsub.ReceiveMessage(ctx)
+			if err != nil {
+				return
+			}
 			select {
+			case ch <- &BrokerMessage{
+				Channel: strings.TrimPrefix(msg.Channel, "realtime:"),
+				Payload: []byte(msg.Payload),
+			}:
 			case <-ctx.Done():
 				return
-			case msg, ok := <-redisCh:
-				if !ok {
-					return
-				}
-				ch <- &BrokerMessage{
-					Channel: msg.Channel[len("realtime:"):],
-					Payload: []byte(msg.Payload),
-				}
 			}
 		}
 	}()
@@ -583,78 +602,39 @@ func (h *Hub) Shutdown() {
 }
 
 func (h *Hub) Run() {
-	go h.runLoop()
-}
-
-func (h *Hub) runLoop() {
 	defer func() {
-		h.log.Info("hub shutdown complete")
 		h.broker.Close()
 		for client := range h.clients {
 			close(client.send)
 		}
+		h.log.Info("hub shutdown complete")
 	}()
 
-	for {
-		select {
-		case <-h.ctx.Done():
-			h.log.Info("hub context cancelled, shutting down")
-			return
-		case <-h.shutdown:
-			h.log.Info("hub received shutdown signal, shutting down")
-			return
-		default:
-			err := h.processMessages()
-			if err != nil {
-				if err == context.Canceled || err == context.DeadlineExceeded {
-					return
-				}
-				h.log.Error("hub message processing loop failed, restarting", zap.Error(err))
-				time.Sleep(2 * time.Second)
-			}
-		}
-	}
-}
-
-func (h *Hub) processMessages() error {
-	const maxBackoff = 30 * time.Second
-	nextBackoff := 1 * time.Second
 	var brokerCh <-chan *BrokerMessage
-	var err error
+	var reconnectTimer *time.Timer
+	nextBackoff := 1 * time.Second
+	const maxBackoff = 30 * time.Second
 
 	for {
-		select {
-		case <-h.ctx.Done():
-			return h.ctx.Err()
-		case <-h.shutdown:
-			return nil
-		default:
-		}
-
-		brokerCh, err = h.broker.Subscribe(h.ctx)
-		if err == nil {
-			h.log.Info("successfully subscribed to broker")
-			break
-		}
-		h.log.Error("failed to subscribe to broker, retrying",
-			zap.Duration("retry_in", nextBackoff),
-			zap.Error(err),
-		)
-
-		select {
-		case <-h.ctx.Done():
-			return h.ctx.Err()
-		case <-h.shutdown:
-			return nil
-		case <-time.After(nextBackoff):
-			nextBackoff *= 2
-			if nextBackoff > maxBackoff {
-				nextBackoff = maxBackoff
+		if brokerCh == nil && reconnectTimer == nil {
+			var err error
+			brokerCh, err = h.broker.Subscribe(h.ctx)
+			if err != nil {
+				h.log.Error("failed to subscribe to broker, retrying",
+					zap.Duration("retry_in", nextBackoff),
+					zap.Error(err),
+				)
+				reconnectTimer = time.NewTimer(nextBackoff)
+				nextBackoff *= 2
+				if nextBackoff > maxBackoff {
+					nextBackoff = maxBackoff
+				}
+			} else {
+				h.log.Info("successfully subscribed to broker")
+				nextBackoff = 1 * time.Second
 			}
 		}
-	}
 
-	for {
 		select {
 		case client := <-h.register:
 			h.clients[client] = make(map[string]bool)
@@ -683,7 +663,6 @@ func (h *Hub) processMessages() error {
 				zap.String("user_id", sub.client.UserID),
 				zap.String("channel", sub.channel),
 			)
-
 			response, _ := json.Marshal(ServerProtocolMessage{Type: TypeSubscribed, Channel: sub.channel})
 			sub.client.send <- response
 
@@ -707,7 +686,8 @@ func (h *Hub) processMessages() error {
 		case msg, ok := <-brokerCh:
 			if !ok {
 				h.log.Warn("broker channel closed, attempting to reconnect")
-				return nil
+				brokerCh = nil
+				continue
 			}
 			wrappedMsg, err := json.Marshal(ServerProtocolMessage{
 				Type:    TypeMessage,
@@ -733,11 +713,21 @@ func (h *Hub) processMessages() error {
 				}
 			}
 
-		case <-h.shutdown:
-			return nil
-
 		case <-h.ctx.Done():
-			return h.ctx.Err()
+			h.log.Info("hub context cancelled, shutting down")
+			return
+
+		case <-h.shutdown:
+			h.log.Info("hub received shutdown signal, shutting down")
+			return
+
+		case <-func() <-chan time.Time {
+			if reconnectTimer == nil {
+				return nil
+			}
+			return reconnectTimer.C
+		}():
+			reconnectTimer = nil
 		}
 	}
 }
@@ -745,7 +735,292 @@ func (h *Hub) processMessages() error {
 
 ---
 
-### `examples/frankenphp-app/Caddyfile`
+## `cadsock/hub_test.go`
+
+```go
+package cadsock
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+)
+
+type mockConn struct {
+	mu          sync.Mutex
+	closed      bool
+	writtenData chan []byte
+	readData    chan []byte
+}
+
+func newMockConn() *mockConn {
+	return &mockConn{
+		writtenData: make(chan []byte, 10),
+		readData:    make(chan []byte, 10),
+	}
+}
+
+func (c *mockConn) SetReadLimit(limit int64)                   {}
+func (c *mockConn) SetReadDeadline(t time.Time) error          { return nil }
+func (c *mockConn) SetPongHandler(h func(appData string) error) {}
+
+func (c *mockConn) ReadMessage() (int, []byte, error) {
+	msg, ok := <-c.readData
+	if !ok {
+		return 0, nil, &websocket.CloseError{Code: websocket.CloseNormalClosure, Text: "connection closed"}
+	}
+	return websocket.TextMessage, msg, nil
+}
+
+func (c *mockConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func (c *mockConn) WriteMessage(messageType int, data []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errors.New("mock connection is closed")
+	}
+	select {
+	case c.writtenData <- data:
+	default:
+	}
+	return nil
+}
+
+func (c *mockConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.closed = true
+		close(c.readData)
+		close(c.writtenData)
+	}
+	return nil
+}
+
+func newTestHub(broker Broker) *Hub {
+	logger, _ := zap.NewDevelopment()
+	hub := NewHub(broker, logger, context.Background())
+	go hub.Run()
+	return hub
+}
+
+func TestHubRegistration(t *testing.T) {
+	broker := NewMemoryBroker()
+	hub := newTestHub(broker)
+	defer hub.Shutdown()
+
+	client := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-1"}
+
+	hub.register <- client
+
+	time.Sleep(10 * time.Millisecond)
+
+	if _, ok := hub.clients[client]; !ok {
+		t.Fatal("client should be registered in the hub")
+	}
+
+	hub.unregister <- client
+	time.Sleep(10 * time.Millisecond)
+
+	if _, ok := hub.clients[client]; ok {
+		t.Fatal("client should be unregistered from the hub")
+	}
+}
+
+func TestHubSubscription(t *testing.T) {
+	broker := NewMemoryBroker()
+	hub := newTestHub(broker)
+	defer hub.Shutdown()
+
+	client := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-1"}
+	hub.register <- client
+
+	sub := subscription{client: client, channel: "news"}
+	hub.subscribe <- sub
+
+	time.Sleep(10 * time.Millisecond)
+
+	if _, ok := hub.channels["news"]; !ok {
+		t.Fatal("channel 'news' should exist")
+	}
+	if _, ok := hub.channels["news"][client]; !ok {
+		t.Fatal("client should be subscribed to channel 'news'")
+	}
+	if _, ok := hub.clients[client]["news"]; !ok {
+		t.Fatal("channel 'news' should be associated with the client")
+	}
+
+	select {
+	case msgBytes := <-client.send:
+		var msg ServerProtocolMessage
+		if err := json.Unmarshal(msgBytes, &msg); err != nil {
+			t.Fatalf("failed to unmarshal confirmation message: %v", err)
+		}
+		if msg.Type != TypeSubscribed || msg.Channel != "news" {
+			t.Fatalf("unexpected subscription confirmation message: got %+v", msg)
+		}
+	case <-time.After(50 * time.Millisecond):
+		t.Fatal("timed out waiting for subscription confirmation")
+	}
+}
+
+func TestHubUnsubscription(t *testing.T) {
+	broker := NewMemoryBroker()
+	hub := newTestHub(broker)
+	defer hub.Shutdown()
+
+	client := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-1"}
+	hub.register <- client
+
+	sub := subscription{client: client, channel: "news"}
+	hub.subscribe <- sub
+	time.Sleep(10 * time.Millisecond)
+
+	<-client.send
+
+	unsub := subscription{client: client, channel: "news"}
+	hub.unsubscribe <- unsub
+	time.Sleep(10 * time.Millisecond)
+
+	if len(hub.channels["news"]) != 0 {
+		t.Fatal("client should be removed from channel 'news'")
+	}
+	if len(hub.clients[client]) != 0 {
+		t.Fatal("channel 'news' should be removed from client's subscriptions")
+	}
+}
+
+func TestHubBroadcast(t *testing.T) {
+	broker := NewMemoryBroker()
+	hub := newTestHub(broker)
+	defer hub.Shutdown()
+
+	client1 := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-1"}
+	client2 := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-2"}
+	client3 := &Client{hub: hub, send: make(chan []byte, 1), UserID: "user-3"}
+
+	hub.register <- client1
+	hub.register <- client2
+	hub.register <- client3
+	time.Sleep(10 * time.Millisecond)
+
+	hub.subscribe <- subscription{client: client1, channel: "news"}
+	hub.subscribe <- subscription{client: client2, channel: "news"}
+	hub.subscribe <- subscription{client: client3, channel: "sports"}
+	time.Sleep(20 * time.Millisecond)
+
+	for len(client1.send) > 0 {
+		<-client1.send
+	}
+	for len(client2.send) > 0 {
+		<-client2.send
+	}
+	for len(client3.send) > 0 {
+		<-client3.send
+	}
+
+	messagePayload := `{"title":"breaking news"}`
+	err := broker.Publish(context.Background(), "news", []byte(messagePayload))
+	if err != nil {
+		t.Fatalf("failed to publish message: %v", err)
+	}
+
+	checkMessage := func(c *Client, t *testing.T) {
+		select {
+		case msgBytes := <-c.send:
+			var msg ServerProtocolMessage
+			if err := json.Unmarshal(msgBytes, &msg); err != nil {
+				t.Fatalf("failed to unmarshal broadcast message: %v", err)
+			}
+			if msg.Type != TypeMessage || msg.Channel != "news" {
+				t.Errorf("unexpected message type or channel: %+v", msg)
+			}
+			if string(msg.Payload) != messagePayload {
+				t.Errorf("unexpected message payload: got %s, want %s", msg.Payload, messagePayload)
+			}
+		case <-time.After(50 * time.Millisecond):
+			t.Error("timed out waiting for message")
+		}
+	}
+
+	checkMessage(client1, t)
+	checkMessage(client2, t)
+
+	select {
+	case <-client3.send:
+		t.Error("client3 should not have received a message on 'news' channel")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestClientErrorHandling(t *testing.T) {
+	hub := newTestHub(NewMemoryBroker())
+	defer hub.Shutdown()
+
+	mockWsConn := newMockConn()
+	client := &Client{hub: hub, conn: mockWsConn, send: make(chan []byte, 10), UserID: "user-err"}
+
+	go client.writePump()
+	go client.readPump()
+	defer client.conn.Close()
+
+	tests := []struct {
+		name          string
+		inputMessage  []byte
+		expectedError string
+	}{
+		{
+			"Invalid JSON",
+			[]byte(`{"action":"subscribe", "channel":}`),
+			"invalid JSON message",
+		},
+		{
+			"Unknown Action",
+			[]byte(`{"action":"delete", "channel":"news"}`),
+			"unknown action: delete",
+		},
+		{
+			"Missing Channel",
+			[]byte(`{"action":"subscribe"}`),
+			"channel must be specified",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockWsConn.readData <- tt.inputMessage
+
+			select {
+			case msgBytes := <-mockWsConn.writtenData:
+				var serverMsg ServerProtocolMessage
+				if err := json.Unmarshal(msgBytes, &serverMsg); err != nil {
+					t.Fatalf("could not unmarshal error response: %v", err)
+				}
+				if serverMsg.Type != TypeError {
+					t.Fatalf("expected message type 'error', got '%s'", serverMsg.Type)
+				}
+				if !strings.Contains(serverMsg.Error, tt.expectedError) {
+					t.Fatalf("expected error message to contain '%s', got '%s'", tt.expectedError, serverMsg.Error)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatal("timed out waiting for error message from server")
+			}
+		})
+	}
+}
+```
+
+---
+
+## `examples/frankenphp-app/Caddyfile`
 
 ```caddyfile
 {
@@ -759,11 +1034,8 @@ func (h *Hub) processMessages() error {
 
 handle @go_paths {
 	go_handler {
-		broadcast_secret "a-very-strong-and-secret-key-for-broadcast"
+		broadcast_secret {$BROADCAST_SECRET_KEY}
 		
-		# Add all the origins you want to allow here.
-		# For example, for a React development server on port 3000:
-		# allowed_origins http://localhost:8080 http://localhost:3000
 		allowed_origins http://localhost:8080
 
 		# driver redis
@@ -777,13 +1049,14 @@ php_server
 
 ---
 
-### `examples/frankenphp-app/auth.php`
+## `examples/frankenphp-app/auth.php`
 
 ```php
 <?php
 require_once __DIR__ . '/vendor/autoload.php';
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
+use Firebase\JWT\ExpiredException;
 
 header('Content-Type: application/json');
 
@@ -810,6 +1083,9 @@ try {
     http_response_code(200);
     echo json_encode(['id' => $userId]);
 
+} catch (ExpiredException $e) {
+    http_response_code(401);
+    echo json_encode(['error' => 'Unauthorized: Token has expired']);
 } catch (Exception $e) {
     http_response_code(401);
     echo json_encode(['error' => 'Unauthorized: ' . $e->getMessage()]);
@@ -818,245 +1094,11 @@ try {
 
 ---
 
-### `examples/frankenphp-app/index.php`
+## `examples/frankenphp-app/broadcast.php`
 
 ```php
 <?php
-$isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
-?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>WebSocket Test</title>
-    <style>
-        .msg-system { color: blue; font-style: italic; }
-        .msg-error { color: red; font-weight: bold; }
-    </style>
-</head>
-<body>
-    <h1>WebSocket Channels</h1>
 
-    <div>
-        <strong>Authentication Status:</strong>
-        <span id="auth-status" style="color: <?php echo $isAuthenticated ? 'green' : 'red'; ?>;">
-            <?php echo $isAuthenticated ? 'Authenticated' : 'Not authenticated'; ?>
-        </span>
-    </div>
-
-    <form id="login-form" style="margin-top: 10px;">
-        <label for="userId">User ID:</label>
-        <input type="text" id="userId" value="user-123">
-        <button type="submit">Login</button>
-        <button type="button" id="logout">Logout</button>
-    </form>
-
-    <hr>
-    <div id="websocket-ui" style="display: <?php echo $isAuthenticated ? 'block' : 'none'; ?>;">
-        <div id="connection-status" style="color: red;">Disconnected</div>
-        <hr>
-        <div>
-            <label for="channel">Channel:</label>
-            <input type="text" id="channel" value="news">
-            <button id="subscribe">Subscribe to Channel</button>
-        </div>
-        <hr>
-        <h2>Messages received:</h2>
-        <ul id="messages"></ul>
-    </div>
-
-    <script>
-        const isAuthenticated = <?php echo json_encode($isAuthenticated); ?>;
-
-        const authStatus = document.getElementById('auth-status');
-        const loginForm = document.getElementById('login-form');
-        const userIdInput = document.getElementById('userId');
-        const logoutBtn = document.getElementById('logout');
-        const websocketUi = document.getElementById('websocket-ui');
-
-        const channelInput = document.getElementById('channel');
-        const subscribeBtn = document.getElementById('subscribe');
-        const messagesList = document.getElementById('messages');
-        const statusDiv = document.getElementById('connection-status');
-        
-        let socket;
-        let reconnectInterval;
-        let reconnectAttempts = 0;
-
-        function connect() {
-            // Prevent multiple parallel connection attempts
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                console.log('WebSocket is already connected.');
-                return;
-            }
-
-            socket = new WebSocket("ws://localhost:8080/ws");
-
-            socket.onopen = function(event) {
-                console.log('WebSocket connection opened.');
-                statusDiv.textContent = 'Connected';
-                statusDiv.style.color = 'green';
-                // Reset reconnect attempts on successful connection
-                reconnectAttempts = 0;
-                if (reconnectInterval) {
-                    clearInterval(reconnectInterval);
-                    reconnectInterval = null;
-                }
-            };
-
-            socket.onmessage = function(event) {
-                const messageData = JSON.parse(event.data);
-                let li = document.createElement("li");
-
-                switch (messageData.type) {
-                    case 'message':
-                        // The payload can be any JSON value, we stringify it for display.
-                        li.textContent = `(Channel: ${messageData.channel}) Payload: ${JSON.stringify(JSON.parse(messageData.payload))}`;
-                        break;
-                    case 'subscribed':
-                        li.textContent = `Successfully subscribed to channel "${messageData.channel}".`;
-                        li.className = 'msg-system';
-                        break;
-                    case 'unsubscribed':
-                         li.textContent = `Successfully unsubscribed from channel "${messageData.channel}".`;
-                        li.className = 'msg-system';
-                        break;
-                     case 'error':
-                        li.textContent = `Server Error: ${messageData.error}`;
-                        li.className = 'msg-error';
-                        break;
-                    default:
-                        li.textContent = `Unknown message type: ${event.data}`;
-                        break;
-                }
-                messagesList.appendChild(li);
-            };
-
-            socket.onclose = function(event) {
-                console.log('WebSocket connection closed.', event.reason);
-                statusDiv.textContent = `Disconnected. (Code: ${event.code})`;
-                statusDiv.style.color = 'red';
-                // Attempt to reconnect if the closure was unexpected
-                if (event.code !== 1000) { // 1000 is normal closure
-                    scheduleReconnect();
-                }
-            };
-
-            socket.onerror = function(error) {
-                console.error('WebSocket Error:', error);
-                // An error will likely be followed by a close event, which will trigger reconnection.
-            };
-        }
-
-        function scheduleReconnect() {
-            if (reconnectInterval) return; // Reconnect already scheduled
-
-            reconnectAttempts++;
-            // Exponential backoff: 2s, 4s, 8s, 16s, max 30s
-            const delay = Math.min(30000, Math.pow(2, reconnectAttempts) * 1000);
-
-            statusDiv.textContent += ` Reconnecting in ${delay / 1000}s...`;
-            console.log(`Scheduling reconnect attempt ${reconnectAttempts} in ${delay}ms`);
-
-            reconnectInterval = setTimeout(() => {
-                reconnectInterval = null; // Clear the timer ID before attempting to connect
-                connect();
-            }, delay);
-        }
-
-        function subscribeToChannel() {
-            const channel = channelInput.value;
-            if (!channel) {
-                alert('Please enter a channel name.');
-                return;
-            }
-
-            if (!socket || socket.readyState !== WebSocket.OPEN) {
-                alert('Not connected to the WebSocket server.');
-                return;
-            }
-
-            const subscribeMsg = {
-                action: "subscribe",
-                channel: channel
-            };
-            socket.send(JSON.stringify(subscribeMsg));
-            console.log(`Sent subscription request for channel: ${channel}`);
-        }
-
-        loginForm.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const userId = userIdInput.value;
-            if (!userId) return;
-
-            try {
-                const response = await fetch('/login.php', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ userId: userId })
-                });
-
-                if (response.ok) {
-                    window.location.reload();
-                } else {
-                    alert('Login failed.');
-                }
-            } catch (error) {
-                console.error('Login request failed:', error);
-                alert('Login request failed.');
-            }
-        });
-
-        logoutBtn.addEventListener('click', async () => {
-            try {
-                const response = await fetch('/logout.php', { method: 'POST' });
-                if (response.ok) {
-                    window.location.reload();
-                } else {
-                    alert('Logout failed.');
-                }
-            } catch (error) {
-                console.error('Logout request failed:', error);
-                alert('Logout request failed.');
-            }
-        });
-
-        subscribeBtn.addEventListener('click', subscribeToChannel);
-        
-        if (isAuthenticated) {
-            connect();
-        }
-    </script>
-</body>
-</html>
-```
-
----
-
-### `examples/frankenphp-app/send.php`
-
-```php
-<?php
-session_start();
-
-function generate_csrf_token() {
-    if (empty($_SESSION['csrf_token'])) {
-        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
-    }
-    return $_SESSION['csrf_token'];
-}
-
-function validate_csrf_token($token) {
-    return isset($_SESSION['csrf_token']) && hash_equals($_SESSION['csrf_token'], $token);
-}
-
-/**
- * Broadcasts a message to the cadsock server using cURL.
- *
- * @param string $channel The channel to publish to.
- * @param string $message The JSON-encoded message payload.
- * @return bool True on success (2xx status code), false on failure.
- */
 function broadcast(string $channel, string $message): bool
 {
     $secret = getenv('BROADCAST_SECRET_KEY');
@@ -1101,6 +1143,334 @@ function broadcast(string $channel, string $message): bool
 
     return true;
 }
+```
+
+---
+
+## `examples/frankenphp-app/index.php`
+
+```php
+<?php
+$isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>WebSocket Test</title>
+    <style>
+        .msg-system { color: blue; font-style: italic; }
+        .msg-error { color: red; font-weight: bold; }
+        #notification {
+            position: fixed;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 10px 20px;
+            border-radius: 5px;
+            color: white;
+            display: none;
+            z-index: 1000;
+        }
+        #notification.success { background-color: #28a745; }
+        #notification.error { background-color: #dc3545; }
+    </style>
+</head>
+<body>
+    <div id="notification"></div>
+
+    <h1>WebSocket Channels</h1>
+
+    <div>
+        <strong>Authentication Status:</strong>
+        <span id="auth-status" style="color: <?php echo $isAuthenticated ? 'green' : 'red'; ?>;">
+            <?php echo $isAuthenticated ? 'Authenticated' : 'Not authenticated'; ?>
+        </span>
+    </div>
+
+    <form id="login-form" style="margin-top: 10px;">
+        <label for="userId">User ID:</label>
+        <input type="text" id="userId" value="user-123">
+        <button type="submit">Login</button>
+        <button type="button" id="logout">Logout</button>
+    </form>
+
+    <hr>
+    <div id="websocket-ui" style="display: <?php echo $isAuthenticated ? 'block' : 'none'; ?>;">
+        <div id="connection-status" style="color: red;">Disconnected</div>
+        <hr>
+        <div>
+            <label for="channel">Channel:</label>
+            <input type="text" id="channel" value="news">
+            <button id="subscribe">Subscribe to Channel</button>
+        </div>
+        <hr>
+        <h2>Messages received:</h2>
+        <ul id="messages"></ul>
+    </div>
+
+    <script>
+        const isAuthenticated = <?php echo json_encode($isAuthenticated); ?>;
+
+        const authStatus = document.getElementById('auth-status');
+        const loginForm = document.getElementById('login-form');
+        const userIdInput = document.getElementById('userId');
+        const logoutBtn = document.getElementById('logout');
+        const websocketUi = document.getElementById('websocket-ui');
+        const notificationDiv = document.getElementById('notification');
+
+        const channelInput = document.getElementById('channel');
+        const subscribeBtn = document.getElementById('subscribe');
+        const messagesList = document.getElementById('messages');
+        const statusDiv = document.getElementById('connection-status');
+        
+        let socket;
+        let reconnectInterval;
+        let reconnectAttempts = 0;
+        let notificationTimeout;
+
+        function showNotification(message, isError = false) {
+            clearTimeout(notificationTimeout);
+            notificationDiv.textContent = message;
+            notificationDiv.className = isError ? 'error' : 'success';
+            notificationDiv.style.display = 'block';
+            notificationTimeout = setTimeout(() => {
+                notificationDiv.style.display = 'none';
+            }, 3000);
+        }
+
+        function connect() {
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                console.log('WebSocket is already connected.');
+                return;
+            }
+
+            socket = new WebSocket("ws://localhost:8080/ws");
+
+            socket.onopen = function(event) {
+                console.log('WebSocket connection opened.');
+                statusDiv.textContent = 'Connected';
+                statusDiv.style.color = 'green';
+                reconnectAttempts = 0;
+                if (reconnectInterval) {
+                    clearInterval(reconnectInterval);
+                    reconnectInterval = null;
+                }
+            };
+
+            socket.onmessage = function(event) {
+                const messageData = JSON.parse(event.data);
+                let li = document.createElement("li");
+
+                switch (messageData.type) {
+                    case 'message':
+                        const payload = messageData.payload;
+                        if (payload && payload.text) {
+                            li.textContent = `(Channel: ${messageData.channel}) Message: ${payload.text} (at ${payload.sent_at})`;
+                        } else {
+                            li.textContent = `(Channel: ${messageData.channel}) Received malformed payload: ${JSON.stringify(payload)}`;
+                            li.className = 'msg-error';
+                        }
+                        break;
+                    case 'subscribed':
+                        li.textContent = `Successfully subscribed to channel "${messageData.channel}".`;
+                        li.className = 'msg-system';
+                        break;
+                    case 'unsubscribed':
+                         li.textContent = `Successfully unsubscribed from channel "${messageData.channel}".`;
+                        li.className = 'msg-system';
+                        break;
+                     case 'error':
+                        li.textContent = `Server Error: ${messageData.error}`;
+                        li.className = 'msg-error';
+                        break;
+                    default:
+                        li.textContent = `Unknown message type: ${event.data}`;
+                        break;
+                }
+                messagesList.appendChild(li);
+            };
+
+            socket.onclose = function(event) {
+                console.log('WebSocket connection closed.', event.reason);
+                statusDiv.textContent = `Disconnected. (Code: ${event.code})`;
+                statusDiv.style.color = 'red';
+                if (event.code !== 1000) {
+                    scheduleReconnect();
+                }
+            };
+
+            socket.onerror = function(error) {
+                console.error('WebSocket Error:', error);
+            };
+        }
+
+        function scheduleReconnect() {
+            if (reconnectInterval) return;
+
+            reconnectAttempts++;
+            const delay = Math.min(30000, Math.pow(2, reconnectAttempts) * 1000);
+
+            statusDiv.textContent += ` Reconnecting in ${delay / 1000}s...`;
+            console.log(`Scheduling reconnect attempt ${reconnectAttempts} in ${delay}ms`);
+
+            reconnectInterval = setTimeout(() => {
+                reconnectInterval = null;
+                connect();
+            }, delay);
+        }
+
+        function subscribeToChannel() {
+            const channel = channelInput.value;
+            if (!channel) {
+                showNotification('Please enter a channel name.', true);
+                return;
+            }
+
+            if (!socket || socket.readyState !== WebSocket.OPEN) {
+                showNotification('Not connected to the WebSocket server.', true);
+                return;
+            }
+
+            const subscribeMsg = {
+                action: "subscribe",
+                channel: channel
+            };
+            socket.send(JSON.stringify(subscribeMsg));
+            console.log(`Sent subscription request for channel: ${channel}`);
+        }
+
+        loginForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const userId = userIdInput.value;
+            if (!userId) return;
+
+            try {
+                const response = await fetch('/login.php', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ userId: userId })
+                });
+
+                if (response.ok) {
+                    window.location.reload();
+                } else {
+                    showNotification('Login failed.', true);
+                }
+            } catch (error) {
+                console.error('Login request failed:', error);
+                showNotification('Login request failed.', true);
+            }
+        });
+
+        logoutBtn.addEventListener('click', async () => {
+            try {
+                const response = await fetch('/logout.php', { method: 'POST' });
+                if (response.ok) {
+                    window.location.reload();
+                } else {
+                    showNotification('Logout failed.', true);
+                }
+            } catch (error) {
+                console.error('Logout request failed:', error);
+                showNotification('Logout request failed.', true);
+            }
+        });
+
+        subscribeBtn.addEventListener('click', subscribeToChannel);
+        
+        if (isAuthenticated) {
+            connect();
+        }
+    </script>
+</body>
+</html>
+```
+
+---
+
+## `examples/frankenphp-app/login.php`
+
+```php
+<?php
+require_once __DIR__ . '/vendor/autoload.php';
+use Firebase\JWT\JWT;
+
+$input = json_decode(file_get_contents('php://input'), true);
+$userId = $input['userId'] ?? null;
+
+if (!$userId) {
+    http_response_code(400);
+    echo json_encode(['error' => 'User ID is required']);
+    exit;
+}
+
+$secretKey = getenv('JWT_SECRET_KEY');
+if (empty($secretKey)) {
+    error_log('JWT_SECRET_KEY environment variable not set');
+    http_response_code(500);
+    echo json_encode(['error' => 'Server configuration error']);
+    exit;
+}
+
+$issuedAt = time();
+$expirationTime = $issuedAt + 3600;
+
+$payload = [
+    'iat' => $issuedAt,
+    'exp' => $expirationTime,
+    'sub' => $userId,
+];
+
+$token = JWT::encode($payload, $secretKey, 'HS256');
+
+setcookie('AUTH_TOKEN', $token, [
+    'expires' => $expirationTime,
+    'path' => '/',
+    'httponly' => true,
+    'samesite' => 'Lax'
+]);
+
+http_response_code(200);
+echo json_encode(['status' => 'success']);
+```
+
+---
+
+## `examples/frankenphp-app/logout.php`
+
+```php
+<?php
+setcookie('AUTH_TOKEN', '', [
+    'expires' => time() - 3600,
+    'path' => '/',
+    'httponly' => true,
+    'samesite' => 'Lax'
+]);
+
+http_response_code(200);
+echo json_encode(['status' => 'logged out']);
+```
+
+---
+
+## `examples/frankenphp-app/send.php`
+
+```php
+<?php
+session_start();
+require_once __DIR__ . '/broadcast.php';
+
+function generate_csrf_token() {
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function validate_csrf_token($token) {
+    return isset($_SESSION['csrf_token']) && hash_equals($_SESSION['csrf_token'], $token);
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($_POST['csrf_token']) || !validate_csrf_token($_POST['csrf_token'])) {
@@ -1108,11 +1478,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $status = "Error: Invalid CSRF token.";
     } else {
         $channel = $_POST['channel'] ?? 'default';
-        $message = $_POST['message'] ?? 'empty message';
+        $messageText = $_POST['message'] ?? 'empty message';
 
-        $fullMessage = "($channel) " . $message . " at " . date('H:i:s');
+        $payload = [
+            'text' => $messageText,
+            'sent_at' => date('c'),
+        ];
         
-        if (broadcast($channel, json_encode($fullMessage))) {
+        if (broadcast($channel, json_encode($payload))) {
             $status = "Message sent to channel '{$channel}'.";
         } else {
             http_response_code(500);
@@ -1156,19 +1529,16 @@ $csrf_token = generate_csrf_token();
 
 ---
 
-### `examples/frankenphp-app/send_cli.php`
+## `examples/frankenphp-app/send_cli.php`
 
 ```php
 <?php
-
-// A command-line script to demonstrate server-to-server broadcasting.
-// Usage: php examples/frankenphp-app/send_cli.php "my channel" "My message from the backend"
+require_once __DIR__ . '/broadcast.php';
 
 if (php_sapi_name() !== 'cli') {
     die("This script can only be run from the command line.");
 }
 
-// Load environment variables if a .env file exists (useful for local dev)
 if (file_exists(__DIR__ . '/.env')) {
     $lines = file(__DIR__ . '/.env', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
     foreach ($lines as $line) {
@@ -1180,70 +1550,19 @@ if (file_exists(__DIR__ . '/.env')) {
     }
 }
 
-/**
- * Broadcasts a message to the cadsock server using cURL.
- *
- * @param string $channel The channel to publish to.
- * @param string $message The JSON-encoded message payload.
- * @return bool True on success (2xx status code), false on failure.
- */
-function broadcast(string $channel, string $message): bool
-{
-    $secret = getenv('BROADCAST_SECRET_KEY');
-    if (empty($secret)) {
-        error_log('BROADCAST_SECRET_KEY environment variable not set');
-        return false;
-    }
-    
-    $url = 'http://localhost:8080/internal/broadcast';
-    $postData = http_build_query([
-        'channel' => $channel,
-        'message' => $message,
-    ]);
-
-    $headers = [
-        "X-Broadcast-Secret: " . $secret,
-    ];
-
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 5);
-    curl_setopt($ch, CURLOPT_VERBOSE, false); // Set to true for debugging
-
-    $response = curl_exec($ch);
-    
-    if (curl_errno($ch)) {
-        error_log('cURL error broadcasting message: ' . curl_error($ch));
-        curl_close($ch);
-        return false;
-    }
-
-    $statusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($statusCode < 200 || $statusCode >= 300) {
-        error_log("Broadcast failed with status code: {$statusCode}. Response: " . $response);
-        return false;
-    }
-
-    return true;
-}
-
-
 $channel = $argv[1] ?? 'default';
 $messageBody = $argv[2] ?? 'A message from the CLI script at ' . date('H:i:s');
-$payload = json_encode("CLI: " . $messageBody);
+
+$payload = [
+    'text' => "CLI: " . $messageBody,
+    'sent_at' => date('c'),
+];
 
 echo "Attempting to broadcast to channel '{$channel}'...\n";
 
-if (broadcast($channel, $payload)) {
+if (broadcast($channel, json_encode($payload))) {
     echo "Message sent successfully.\n";
 } else {
     echo "Failed to send message. Check server logs for details.\n";
     exit(1);
 }
-```

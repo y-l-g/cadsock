@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 
@@ -46,6 +48,13 @@ func (h *GoHandler) Provision(ctx caddy.Context) error {
 	h.log = ctx.Logger(h)
 	h.httpClient = &http.Client{}
 	h.ctx, h.cancel = context.WithCancel(ctx)
+
+	if err := h.validateAuthEndpoint(); err != nil {
+		return err
+	}
+	if h.BroadcastSecret == "" {
+		return errors.New("broadcast_secret is required and cannot be empty")
+	}
 
 	h.upgrader = websocket.Upgrader{
 		ReadBufferSize:  1024,
@@ -90,8 +99,8 @@ func (h *GoHandler) Provision(ctx caddy.Context) error {
 
 func (h *GoHandler) Cleanup() error {
 	h.log.Info("cleaning up handler resources")
-	h.cancel()
 	h.hub.Shutdown()
+	h.cancel()
 	return nil
 }
 
@@ -244,6 +253,39 @@ func (h *GoHandler) serveWs(w http.ResponseWriter, r *http.Request) error {
 
 	go client.writePump()
 	client.readPump()
+
+	return nil
+}
+
+func (h *GoHandler) validateAuthEndpoint() error {
+	if h.AuthEndpoint == "" {
+		return errors.New("auth_endpoint cannot be empty")
+	}
+
+	parsedURL, err := url.Parse(h.AuthEndpoint)
+	if err != nil {
+		return fmt.Errorf("invalid auth_endpoint URL: %w", err)
+	}
+
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return fmt.Errorf("auth_endpoint must use http or https scheme, got: %s", parsedURL.Scheme)
+	}
+
+	host := parsedURL.Hostname()
+	if host == "localhost" || host == "127.0.0.1" {
+		return nil
+	}
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("failed to lookup IP for auth_endpoint host %s: %w", host, err)
+	}
+
+	for _, ip := range ips {
+		if ip.IsPrivate() {
+			return fmt.Errorf("auth_endpoint resolves to a private IP address: %s", ip.String())
+		}
+	}
 
 	return nil
 }

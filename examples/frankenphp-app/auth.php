@@ -2,6 +2,7 @@
 require_once __DIR__ . '/vendor/autoload.php';
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
+use Firebase\JWT\ExpiredException;
 
 header('Content-Type: application/json');
 
@@ -28,6 +29,9 @@ try {
     http_response_code(200);
     echo json_encode(['id' => $userId]);
 
+} catch (ExpiredException $e) {
+    http_response_code(401);
+    echo json_encode(['error' => 'Unauthorized: Token has expired']);
 } catch (Exception $e) {
     http_response_code(401);
     echo json_encode(['error' => 'Unauthorized: ' . $e->getMessage()]);

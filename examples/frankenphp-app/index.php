@@ -9,9 +9,24 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
     <style>
         .msg-system { color: blue; font-style: italic; }
         .msg-error { color: red; font-weight: bold; }
+        #notification {
+            position: fixed;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 10px 20px;
+            border-radius: 5px;
+            color: white;
+            display: none;
+            z-index: 1000;
+        }
+        #notification.success { background-color: #28a745; }
+        #notification.error { background-color: #dc3545; }
     </style>
 </head>
 <body>
+    <div id="notification"></div>
+
     <h1>WebSocket Channels</h1>
 
     <div>
@@ -50,6 +65,7 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
         const userIdInput = document.getElementById('userId');
         const logoutBtn = document.getElementById('logout');
         const websocketUi = document.getElementById('websocket-ui');
+        const notificationDiv = document.getElementById('notification');
 
         const channelInput = document.getElementById('channel');
         const subscribeBtn = document.getElementById('subscribe');
@@ -59,9 +75,19 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
         let socket;
         let reconnectInterval;
         let reconnectAttempts = 0;
+        let notificationTimeout;
+
+        function showNotification(message, isError = false) {
+            clearTimeout(notificationTimeout);
+            notificationDiv.textContent = message;
+            notificationDiv.className = isError ? 'error' : 'success';
+            notificationDiv.style.display = 'block';
+            notificationTimeout = setTimeout(() => {
+                notificationDiv.style.display = 'none';
+            }, 3000);
+        }
 
         function connect() {
-            // Prevent multiple parallel connection attempts
             if (socket && socket.readyState === WebSocket.OPEN) {
                 console.log('WebSocket is already connected.');
                 return;
@@ -73,7 +99,6 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
                 console.log('WebSocket connection opened.');
                 statusDiv.textContent = 'Connected';
                 statusDiv.style.color = 'green';
-                // Reset reconnect attempts on successful connection
                 reconnectAttempts = 0;
                 if (reconnectInterval) {
                     clearInterval(reconnectInterval);
@@ -87,8 +112,13 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
 
                 switch (messageData.type) {
                     case 'message':
-                        // The payload can be any JSON value, we stringify it for display.
-                        li.textContent = `(Channel: ${messageData.channel}) Payload: ${JSON.stringify(JSON.parse(messageData.payload))}`;
+                        const payload = messageData.payload;
+                        if (payload && payload.text) {
+                            li.textContent = `(Channel: ${messageData.channel}) Message: ${payload.text} (at ${payload.sent_at})`;
+                        } else {
+                            li.textContent = `(Channel: ${messageData.channel}) Received malformed payload: ${JSON.stringify(payload)}`;
+                            li.className = 'msg-error';
+                        }
                         break;
                     case 'subscribed':
                         li.textContent = `Successfully subscribed to channel "${messageData.channel}".`;
@@ -113,30 +143,27 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
                 console.log('WebSocket connection closed.', event.reason);
                 statusDiv.textContent = `Disconnected. (Code: ${event.code})`;
                 statusDiv.style.color = 'red';
-                // Attempt to reconnect if the closure was unexpected
-                if (event.code !== 1000) { // 1000 is normal closure
+                if (event.code !== 1000) {
                     scheduleReconnect();
                 }
             };
 
             socket.onerror = function(error) {
                 console.error('WebSocket Error:', error);
-                // An error will likely be followed by a close event, which will trigger reconnection.
             };
         }
 
         function scheduleReconnect() {
-            if (reconnectInterval) return; // Reconnect already scheduled
+            if (reconnectInterval) return;
 
             reconnectAttempts++;
-            // Exponential backoff: 2s, 4s, 8s, 16s, max 30s
             const delay = Math.min(30000, Math.pow(2, reconnectAttempts) * 1000);
 
             statusDiv.textContent += ` Reconnecting in ${delay / 1000}s...`;
             console.log(`Scheduling reconnect attempt ${reconnectAttempts} in ${delay}ms`);
 
             reconnectInterval = setTimeout(() => {
-                reconnectInterval = null; // Clear the timer ID before attempting to connect
+                reconnectInterval = null;
                 connect();
             }, delay);
         }
@@ -144,12 +171,12 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
         function subscribeToChannel() {
             const channel = channelInput.value;
             if (!channel) {
-                alert('Please enter a channel name.');
+                showNotification('Please enter a channel name.', true);
                 return;
             }
 
             if (!socket || socket.readyState !== WebSocket.OPEN) {
-                alert('Not connected to the WebSocket server.');
+                showNotification('Not connected to the WebSocket server.', true);
                 return;
             }
 
@@ -176,11 +203,11 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
                 if (response.ok) {
                     window.location.reload();
                 } else {
-                    alert('Login failed.');
+                    showNotification('Login failed.', true);
                 }
             } catch (error) {
                 console.error('Login request failed:', error);
-                alert('Login request failed.');
+                showNotification('Login request failed.', true);
             }
         });
 
@@ -190,11 +217,11 @@ $isAuthenticated = isset($_COOKIE['AUTH_TOKEN']);
                 if (response.ok) {
                     window.location.reload();
                 } else {
-                    alert('Logout failed.');
+                    showNotification('Logout failed.', true);
                 }
             } catch (error) {
                 console.error('Logout request failed:', error);
-                alert('Logout request failed.');
+                showNotification('Logout request failed.', true);
             }
         });
 

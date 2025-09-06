@@ -9,13 +9,12 @@
 
 handle @go_paths {
 	go_handler {
-		broadcast_secret "a-very-strong-and-secret-key-for-broadcast"
+		broadcast_secret {$BROADCAST_SECRET_KEY}
 		
-		# allowed_origins http://localhost:8080 http://localhost:3000
 		allowed_origins http://localhost:8080
 
-		# driver redis
-		# redis_address localhost:6379
+		driver redis
+		redis_address localhost:6379
 		# auth_endpoint http://localhost:8080/auth.php
 	}
 }

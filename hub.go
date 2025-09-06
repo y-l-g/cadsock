@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -204,23 +205,22 @@ func (b *RedisBroker) Subscribe(ctx context.Context) (<-chan *BrokerMessage, err
 		return nil, err
 	}
 
-	ch := make(chan *BrokerMessage)
+	ch := make(chan *BrokerMessage, 256)
 	go func() {
 		defer close(ch)
 		defer pubsub.Close()
-		redisCh := pubsub.Channel()
 		for {
+			msg, err := pubsub.ReceiveMessage(ctx)
+			if err != nil {
+				return
+			}
 			select {
+			case ch <- &BrokerMessage{
+				Channel: strings.TrimPrefix(msg.Channel, "realtime:"),
+				Payload: []byte(msg.Payload),
+			}:
 			case <-ctx.Done():
 				return
-			case msg, ok := <-redisCh:
-				if !ok {
-					return
-				}
-				ch <- &BrokerMessage{
-					Channel: msg.Channel[len("realtime:"):],
-					Payload: []byte(msg.Payload),
-				}
 			}
 		}
 	}()
@@ -269,78 +269,39 @@ func (h *Hub) Shutdown() {
 }
 
 func (h *Hub) Run() {
-	go h.runLoop()
-}
-
-func (h *Hub) runLoop() {
 	defer func() {
-		h.log.Info("hub shutdown complete")
 		h.broker.Close()
 		for client := range h.clients {
 			close(client.send)
 		}
+		h.log.Info("hub shutdown complete")
 	}()
 
-	for {
-		select {
-		case <-h.ctx.Done():
-			h.log.Info("hub context cancelled, shutting down")
-			return
-		case <-h.shutdown:
-			h.log.Info("hub received shutdown signal, shutting down")
-			return
-		default:
-			err := h.processMessages()
-			if err != nil {
-				if err == context.Canceled || err == context.DeadlineExceeded {
-					return
-				}
-				h.log.Error("hub message processing loop failed, restarting", zap.Error(err))
-				time.Sleep(2 * time.Second)
-			}
-		}
-	}
-}
-
-func (h *Hub) processMessages() error {
-	const maxBackoff = 30 * time.Second
-	nextBackoff := 1 * time.Second
 	var brokerCh <-chan *BrokerMessage
-	var err error
+	var reconnectTimer *time.Timer
+	nextBackoff := 1 * time.Second
+	const maxBackoff = 30 * time.Second
 
 	for {
-		select {
-		case <-h.ctx.Done():
-			return h.ctx.Err()
-		case <-h.shutdown:
-			return nil
-		default:
-		}
-
-		brokerCh, err = h.broker.Subscribe(h.ctx)
-		if err == nil {
-			h.log.Info("successfully subscribed to broker")
-			break
-		}
-		h.log.Error("failed to subscribe to broker, retrying",
-			zap.Duration("retry_in", nextBackoff),
-			zap.Error(err),
-		)
-
-		select {
-		case <-h.ctx.Done():
-			return h.ctx.Err()
-		case <-h.shutdown:
-			return nil
-		case <-time.After(nextBackoff):
-			nextBackoff *= 2
-			if nextBackoff > maxBackoff {
-				nextBackoff = maxBackoff
+		if brokerCh == nil && reconnectTimer == nil {
+			var err error
+			brokerCh, err = h.broker.Subscribe(h.ctx)
+			if err != nil {
+				h.log.Error("failed to subscribe to broker, retrying",
+					zap.Duration("retry_in", nextBackoff),
+					zap.Error(err),
+				)
+				reconnectTimer = time.NewTimer(nextBackoff)
+				nextBackoff *= 2
+				if nextBackoff > maxBackoff {
+					nextBackoff = maxBackoff
+				}
+			} else {
+				h.log.Info("successfully subscribed to broker")
+				nextBackoff = 1 * time.Second
 			}
 		}
-	}
 
-	for {
 		select {
 		case client := <-h.register:
 			h.clients[client] = make(map[string]bool)
@@ -369,7 +330,6 @@ func (h *Hub) processMessages() error {
 				zap.String("user_id", sub.client.UserID),
 				zap.String("channel", sub.channel),
 			)
-
 			response, _ := json.Marshal(ServerProtocolMessage{Type: TypeSubscribed, Channel: sub.channel})
 			sub.client.send <- response
 
@@ -393,7 +353,8 @@ func (h *Hub) processMessages() error {
 		case msg, ok := <-brokerCh:
 			if !ok {
 				h.log.Warn("broker channel closed, attempting to reconnect")
-				return nil
+				brokerCh = nil
+				continue
 			}
 			wrappedMsg, err := json.Marshal(ServerProtocolMessage{
 				Type:    TypeMessage,
@@ -419,11 +380,21 @@ func (h *Hub) processMessages() error {
 				}
 			}
 
-		case <-h.shutdown:
-			return nil
-
 		case <-h.ctx.Done():
-			return h.ctx.Err()
+			h.log.Info("hub context cancelled, shutting down")
+			return
+
+		case <-h.shutdown:
+			h.log.Info("hub received shutdown signal, shutting down")
+			return
+
+		case <-func() <-chan time.Time {
+			if reconnectTimer == nil {
+				return nil
+			}
+			return reconnectTimer.C
+		}():
+			reconnectTimer = nil
 		}
 	}
 }

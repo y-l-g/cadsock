@@ -1,5 +1,6 @@
 <?php
 session_start();
+require_once __DIR__ . '/broadcast.php';
 
 function generate_csrf_token() {
     if (empty($_SESSION['csrf_token'])) {
@@ -12,69 +13,20 @@ function validate_csrf_token($token) {
     return isset($_SESSION['csrf_token']) && hash_equals($_SESSION['csrf_token'], $token);
 }
 
-/**
- * Broadcasts a message to the cadsock server using cURL.
- *
- * @param string $channel The channel to publish to.
- * @param string $message The JSON-encoded message payload.
- * @return bool True on success (2xx status code), false on failure.
- */
-function broadcast(string $channel, string $message): bool
-{
-    $secret = getenv('BROADCAST_SECRET_KEY');
-    if (empty($secret)) {
-        error_log('BROADCAST_SECRET_KEY environment variable not set');
-        return false;
-    }
-    
-    $url = 'http://localhost:8080/internal/broadcast';
-    $postData = http_build_query([
-        'channel' => $channel,
-        'message' => $message,
-    ]);
-
-    $headers = [
-        "X-Broadcast-Secret: " . $secret,
-    ];
-
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $url);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 5);
-
-    $response = curl_exec($ch);
-    
-    if (curl_errno($ch)) {
-        error_log('cURL error broadcasting message: ' . curl_error($ch));
-        curl_close($ch);
-        return false;
-    }
-
-    $statusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($statusCode < 200 || $statusCode >= 300) {
-        error_log("Broadcast failed with status code: {$statusCode}. Response: " . $response);
-        return false;
-    }
-
-    return true;
-}
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($_POST['csrf_token']) || !validate_csrf_token($_POST['csrf_token'])) {
         http_response_code(403);
         $status = "Error: Invalid CSRF token.";
     } else {
         $channel = $_POST['channel'] ?? 'default';
-        $message = $_POST['message'] ?? 'empty message';
+        $messageText = $_POST['message'] ?? 'empty message';
 
-        $fullMessage = "($channel) " . $message . " at " . date('H:i:s');
+        $payload = [
+            'text' => $messageText,
+            'sent_at' => date('c'),
+        ];
         
-        if (broadcast($channel, json_encode($fullMessage))) {
+        if (broadcast($channel, json_encode($payload))) {
             $status = "Message sent to channel '{$channel}'.";
         } else {
             http_response_code(500);

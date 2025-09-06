@@ -2,7 +2,7 @@
 
 A high-performance, language-agnostic WebSocket module for the Caddy web server. It provides a resilient, real-time messaging hub that can be integrated with any backend application capable of making HTTP requests.
 
-The module is built in Go and leverages Caddy's powerful, managed lifecycle to offer a scalable, secure, and efficient solution for adding real-time features to your web applications.
+The module is built in Go and leverages Caddy's powerful, managed lifecycle to offer a scalable and efficient solution for adding real-time features to your web applications.
 
 ## Core Concepts
 
@@ -17,15 +17,15 @@ The module operates by exposing two primary endpoints, both managed by the `go_h
 
 1.  A client attempts to open a WebSocket connection to `/ws`.
 2.  The module intercepts this request and makes an internal, server-to-server HTTP `GET` request to the configured `auth_endpoint`. For security, only a **safe subset of headers** from the original client request are forwarded, including `Cookie`, `Authorization`, `User-Agent`, and IP-forwarding headers.
-3.  Your backend application at the `auth_endpoint` receives this request. It is responsible for validating the user's credentials using the provided headers (e.g., by decoding a JWT from a bearer token or validating a session cookie).
+3.  Your backend application at the `auth_endpoint` receives this request. It is responsible for validating the user's credentials (e.g., by decoding a JWT, checking a session cookie, or validating an API key). Your backend **must** handle logic such as token expiration.
 4.  If the user is valid, your backend **must** respond with a `200 OK` status and a JSON body containing a unique user identifier, such as `{"id": "user-123"}`.
-5.  Any other response status or a malformed JSON body is treated as an authentication failure. If authentication succeeds, `cadsock` upgrades the client's connection to a WebSocket; otherwise, the connection is rejected with an HTTP error.
+5.  Any other response status or a malformed JSON body is treated as an authentication failure. If authentication succeeds, `cadsock` upgrades the client's connection to a WebSocket; otherwise, the connection is rejected.
 
 ### The Broadcast Flow
 
-Broadcasting is designed for server-to-server communication and is secured by a shared secret key.
+Broadcasting is designed for secure server-to-server communication.
 
-1.  An event occurs in your backend application (e.g., a new order is placed, a user posts a comment).
+1.  An event occurs in your backend application (e.g., a new order is placed).
 2.  Your backend sends an HTTP `POST` request to the module's `/internal/broadcast` endpoint.
 3.  This request **must** include a secret token in the `X-Broadcast-Secret` header to authenticate the broadcast request itself.
 4.  The body of the POST request must contain two form fields: `channel` (the topic to publish to) and `message` (the payload, which must be a valid JSON value).
@@ -35,12 +35,14 @@ Broadcasting is designed for server-to-server communication and is secured by a 
 ## Features
 
 -   **Language-Agnostic:** Your backend can be written in PHP, Python, Node.js, Ruby, or any other language capable of making HTTP requests.
--   **Secure Authentication:** Forwards a safe whitelist of headers (`Cookie`, `Authorization`, etc.) to your backend, supporting virtually any authentication scheme without exposing internal server details.
--   **Secure by Default:** The critical `/internal/broadcast` endpoint is protected by a mandatory shared secret, preventing unauthorized message publishing.
--   **Resilient and Scalable:** Features automatic reconnection to the message broker (e.g., Redis) with exponential backoff. Start with an in-memory broker and scale horizontally to a Redis Pub/Sub cluster with a single line of configuration.
--   **Unit Tested Core:** The central hub logic is covered by unit tests, ensuring reliability and simplifying maintenance.
--   **Flexible Origin Control:** Use the `allowed_origins` directive to precisely control which domains can establish WebSocket connections, perfect for securing production and enabling local development.
--   **Robust Communication Protocol:** All server-to-client communication uses a clear JSON protocol, providing clients with explicit confirmations and detailed error messages for easier debugging.
+-   **Secure Authentication Hook:** Forwards a safe whitelist of headers (`Cookie`, `Authorization`, etc.) to your backend, supporting virtually any authentication scheme.
+-   **Security-Conscious Design:**
+    -   The critical `/internal/broadcast` endpoint is protected by a mandatory shared secret.
+    -   The `auth_endpoint` configuration is validated to prevent SSRF vulnerabilities.
+-   **Robust Broker Reconnection:** Automatically reconnects to the message broker (e.g., Redis) with exponential backoff, ensuring resilience against network partitions or broker restarts.
+-   **Scalable:** Start with a simple in-memory broker for single-instance deployments and scale horizontally to a Redis Pub/Sub cluster with a single line of configuration.
+-   **Comprehensive Unit Tests:** The central hub logic (client registration, subscriptions, broadcasting) is covered by an extensive suite of unit tests, ensuring reliability and simplifying maintenance.
+-   **Flexible Origin Control:** Use the `allowed_origins` directive to precisely control which domains can establish WebSocket connections.
 
 ## Usage Guide
 
@@ -64,14 +66,14 @@ Add a `handle` block to your `Caddyfile` to configure and activate the module.
 handle @cadsock_paths {
     go_handler {
         # The shared secret for securing the broadcast endpoint.
-        # This is mandatory for production.
-        broadcast_secret "your-very-strong-and-secret-key"
+        # CRITICAL: This MUST be loaded from an environment variable in production.
+        broadcast_secret {$BROADCAST_SECRET_KEY}
 
         # The internal URL for the authentication webhook.
         auth_endpoint http://localhost:8080/auth.php
 
         # (Optional) A space-separated list of allowed WebSocket origins.
-        # Defaults to same-origin if not set.
+        # Defaults to a same-origin policy if not set.
         allowed_origins http://localhost:8080 http://localhost:3000
 
         # (Optional) The broadcast backend driver ("memory" or "redis").
@@ -85,13 +87,13 @@ handle @cadsock_paths {
 
 #### Configuration Directives
 
-| Directive | Description | Default Value |
-| :--- | :--- | :--- |
-| `broadcast_secret` | **(Required)** The shared secret sent in the `X-Broadcast-Secret` header. | (none) |
-| `auth_endpoint` | The internal URL for the authentication webhook. | `http://localhost:8080/auth.php` |
-| `allowed_origins` | A space-separated list of allowed WebSocket origins. | (Same-origin policy) |
-| `driver` | The broadcast backend (`memory` or `redis`). | `memory` |
-| `redis_address` | The address of the Redis server. | `localhost:6379` |
+| Directive          | Description                                                    | Default Value                      |
+| :----------------- | :------------------------------------------------------------- | :--------------------------------- |
+| `broadcast_secret` | **(Required)** The shared secret sent in the `X-Broadcast-Secret` header. | (none)                             |
+| `auth_endpoint`    | The internal URL for the authentication webhook.               | `http://localhost:8080/auth.php`   |
+| `allowed_origins`  | A space-separated list of allowed WebSocket origins.           | (Same-origin policy)               |
+| `driver`           | The broadcast backend (`memory` or `redis`).                   | `memory`                           |
+| `redis_address`    | The address of the Redis server.                               | `localhost:6379`                   |
 
 ### 3. Implement Backend Endpoints
 
@@ -107,7 +109,7 @@ Your application is responsible for two key pieces of logic:
     -   The request must include the header: `X-Broadcast-Secret: your-very-strong-and-secret-key`.
     -   The request body must be `application/x-www-form-urlencoded` with two fields:
         -   `channel`: The target channel name (e.g., `orders`).
-        -   `message`: The message payload, **which must be a valid JSON value** (e.g., a JSON-encoded string `"hello"`, a number `123`, or an object `{"foo":"bar"}`).
+        -   `message`: The message payload, **which must be a valid JSON value** (e.g., a JSON-encoded object `{"foo":"bar"}`).
 
 ## Communication Protocol
 
@@ -119,14 +121,14 @@ Clients send JSON messages to the `/ws` endpoint to manage subscriptions.
     ```json
     { "action": "subscribe", "channel": "channel_name" }
     ```
-    **Unsubscribe:**
+-   **Unsubscribe:**
     ```json
     { "action": "unsubscribe", "channel": "channel_name" }
     ```
 
 ### Server-to-Client (JSON)
 
-The server sends structured JSON messages to clients to confirm actions or deliver broadcasts. All messages from the server have a `type` field.
+The server sends structured JSON messages to clients. All messages from the server have a `type` field.
 
 -   **Subscription Confirmation:**
     ```json
@@ -137,7 +139,7 @@ The server sends structured JSON messages to clients to confirm actions or deliv
     {
       "type": "message",
       "channel": "channel_name",
-      "payload": "your-json-encoded-message"
+      "payload": { "your": "json-object" }
     }
     ```
 -   **Error Message:** Sent when the client sends a malformed or invalid request.
@@ -147,26 +149,19 @@ The server sends structured JSON messages to clients to confirm actions or deliv
 
 ## Example Application
 
-A complete example of a backend application using **FrankenPHP** is provided in the `examples/frankenphp-app` directory. It includes a working `Caddyfile` and all necessary PHP scripts to demonstrate the authentication and broadcast flows.
+A complete example of a backend application using **FrankenPHP** is provided in the `examples/frankenphp-app` directory. It includes a working `Caddyfile` and all necessary PHP scripts to demonstrate the authentication and broadcast flows, following best practices.
 
-The example has been updated to follow best practices:
--   It reads secrets from environment variables rather than hardcoding them.
--   It uses **cURL** for robust server-to-server broadcast requests.
--   The frontend includes **automatic reconnection logic** with exponential backoff.
--   It includes a `send_cli.php` script demonstrating the primary server-to-server broadcast use case.
-
-To run the example, first build the custom Caddy binary.
+To run the example, first build the custom Caddy binary with FrankenPHP support. This command is complex because it statically links the PHP interpreter.
 
 ```console
 CGO_ENABLED=1 \
-XCADDY_GO_BUILD_FLAGS="-ldflags='-w -s' -tags=nobadger,nomysql,nopgx,nowatcher" \
+XCADDY_GO_BUILD_FLAGS="-ldflags='-w -s'" \
 CGO_CFLAGS=$(php-config --includes) \
 CGO_LDFLAGS="$(php-config --ldflags) $(php-config --libs)" \
 xcaddy build \
     --output examples/frankenphp-app/frankenphp \
     --with github.com/y-l-g/cadsock=. \
-    --with github.com/dunglas/frankenphp/caddy \
-    --with github.com/dunglas/caddy-cbrotli
+    --with github.com/dunglas/frankenphp/caddy
 ```
 
 Then, from the project root:
@@ -177,10 +172,23 @@ JWT_SECRET_KEY='your-super-secret-key' \
 BROADCAST_SECRET_KEY='your-very-strong-and-secret-key' \
 ./frankenphp run
 ```
-Then visit localhost:8080 and localhost:8080/send.php
 
-## Known Limitations & Future Work
+Then visit `http://localhost:8080` to see the client and `http://localhost:8080/send.php` to broadcast messages.
 
--   **No Presence Management:** The module is stateless and does not track which users are in which channels. Building features like "who's online" requires an external state store managed by your application. This is a deliberate design choice to keep the module simple and scalable.
--   **Expand Test Coverage:** While the core hub logic is unit-tested, integration tests could be added to further guarantee stability across different versions of Caddy and other dependencies.
--   **Advanced Protocol Features:** The client-server protocol could be extended to include acknowledgements (QoS), request IDs, or binary message support in the future.
+## Roadmap & Future Work
+
+This module is functional but has room for improvement. The following areas are key priorities for moving towards a production-ready state. Contributions are welcome.
+
+-   **Hardening & Performance Tuning:**
+    -   Conduct load testing to identify and eliminate bottlenecks.
+    -   Optimize buffer sizes and goroutine management for high-concurrency scenarios.
+    -   Perform security audits and third-party dependency reviews.
+
+-   **Integration & End-to-End Testing:**
+    -   While the core logic is unit-tested, a suite of integration tests is needed to validate behavior across different Caddy versions, with a real Redis instance, and against various client libraries.
+
+-   **No Presence Management (By Design):**
+    -   The module is stateless regarding user presence (e.g., "who's online in this channel"). This is a deliberate design choice to keep the module simple and horizontally scalable. Presence features must be built within your main application, likely using an external state store like Redis or a database.
+
+-   **Advanced Protocol Features:**
+    -   The client-server protocol could be extended to include message acknowledgements (QoS), request IDs for RPC-style communication, or support for binary payloads.
